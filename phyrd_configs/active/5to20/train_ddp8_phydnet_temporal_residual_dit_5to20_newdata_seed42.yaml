@@ -1,0 +1,94 @@
+# PhyDNet + temporal residual DiT joint training on the new DiffCast HDF5.
+# The deterministic backbone is initialized from the completed new-data
+# PhyDNet baseline and remains trainable during joint optimization.
+# Launch on all eight GPUs with scripts/train.py.
+seed: 42
+device: cuda:0
+stage: joint_residual
+data:
+  format: diffcast_h5
+  root: /test1/wzq/data/sevir_5to20/sevir_vil_25frames_raw_384_diffcast_date_with_meta.h5
+  split: train
+  max_samples: null
+  input_frames: 5
+  output_frames: 20
+  window_start_index: 0
+  model_resolution: 128
+  spatial_preprocess: diffcast_bilinear
+  batch_size: 16
+  num_workers: 4
+model:
+  base_channels: 64
+  diffusion_steps: 1000
+  freeze_deterministic: false
+  deterministic:
+    name: phydnet_external
+    params:
+      root: /test1/wzq/Weather/PhyDNet
+      model_resolution: 128
+  deterministic_checkpoint: /test1/wzq/Weather/PhyDNet/save/sevir_5to20_v2_corrected/phydnet_sevir_5in20out_best_upto200.pth
+  probabilistic:
+    name: temporal_residual_dit
+    params:
+      image_size: 128
+      patch_size: 4
+      hidden_size: 256
+      depth: 8
+      num_heads: 8
+      mlp_ratio: 4.0
+      high_frequency_channels: 48
+      gradient_checkpointing: true
+      diffusion_steps: 1000
+      prediction_type: v
+      residual_stats_path: artifacts/calibration/phydnet_residual_stats_train_5to20_newdata.json
+      x0_clip: 5.0
+      x0_clip_quantile: 0.995
+      high_frequency_loss_weight: 0.10
+      intensity_loss_weight: 0.05
+      intensity_threshold: 0.40
+      intensity_temperature: 0.08
+joint_training:
+  warmup_epochs: 5
+  deterministic_weight: 0.5
+  diffusion_weight: 0.5
+  deterministic_learning_rate: 0.000028
+  diffusion_learning_rate: 0.00085
+optimization:
+  learning_rate: 0.00085
+  betas: [0.9, 0.999]
+  weight_decay: 0.00001
+  max_steps: 200000
+  scheduler: cosine
+  min_lr: 0.00001
+  warmup_lr: 0.00001
+  warmup_epochs: 0.1
+  log_every: 20
+  precision: bf16
+  grad_clip: 1.0
+validation:
+  enabled: true
+  split: val_model
+  every_epochs: 5
+  max_batches: 32
+post_training_test:
+  enabled: true
+  split: report_test
+  batch_size: 1
+  num_workers: 4
+  ensemble_size: 10
+  sampling_steps: 20
+  register_result: true
+  registry_path: RESULTS_REGISTRY.csv
+  experiment_name: New-data PhyDNet plus temporal residual DiT joint
+physics:
+  enabled: false
+  robust_scale: 0.05
+  tolerance: 0.1
+  gamma_nadv: 1.0
+  pool_sizes: [8, 16, 32]
+  alpha_mass: 0.25
+  lambda_train: 0.0
+artifacts:
+  root: artifacts/experiments
+  deterministic_name: phydnet_external_newdata
+  probabilistic_name: temporal_residual_dit_joint_ddp8_b16_newdata

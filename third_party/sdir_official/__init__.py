@@ -1,0 +1,1 @@
+"""Vendored official SDIR implementation."""

@@ -1,0 +1,27 @@
+# Experiment outputs and checkpoints
+artifacts/
+Exps_PL/
+test_outputs/
+
+# Python cache
+__pycache__/
+.pytest_cache/
+*.pyc
+
+# Model weights and datasets
+*.ckpt
+*.pt
+*.pth
+*.h5
+*.npz
+*.npy
+
+# Logs and dumps
+*.log
+core.*
+wandb/
+lightning_logs/
+
+# Local environment
+.env
+.env.*

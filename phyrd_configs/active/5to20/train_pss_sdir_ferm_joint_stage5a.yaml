@@ -1,0 +1,104 @@
+seed: 42
+device: cuda:0
+stage: deterministic
+
+runtime_notes:
+  physical_gpus: [1, 3, 5, 7]
+  excluded_hot_gpus: [0, 2, 4, 6]
+  triton_ptxas: /test1/wzq/envs/sdir/lib/python3.10/site-packages/triton/backends/nvidia/bin/ptxas
+
+initialization:
+  checkpoint: /test1/wzq/PhyRD/artifacts/experiments/pss_sdir_ferm_stage4b_ferm_only/20260728_153509/checkpoints/best_ferm_only.pt
+  mode: model_only_fresh_optimizer
+
+data:
+  format: diffcast_h5
+  root: /test1/wzq/data/sevir_5to20/sevir_vil_25frames_raw_384_diffcast_date_with_meta.h5
+  split: train
+  max_samples: null
+  input_frames: 5
+  output_frames: 20
+  window_start_index: 0
+  model_resolution: 128
+  spatial_preprocess: diffcast_bilinear
+  batch_size: 8
+  num_workers: 4
+
+model:
+  base_channels: 32
+  diffusion_steps: 100
+  freeze_deterministic: false
+  deterministic:
+    name: pss_sdir_ferm
+    params:
+      sdir_checkpoint: /test1/wzq/PhyRD/artifacts/experiments/sdir_official_udip_b8_200e/20260722_210249/checkpoints/checkpoint_best.pt
+      patch_size: 4
+      hidden_size: 512
+      num_heads: 4
+      depth: 8
+      frequency_stride: 16
+      curriculum_alpha: 1.0
+      curriculum_beta: 3.0
+      pcpsd_weight: 0.01
+      model_resolution: 128
+      ferm_hidden_dim: 320
+      ferm_depth: 3
+      ferm_num_heads: 8
+      ferm_mlp_ratio: 4
+      ferm_gate_init: 0.001
+      ferm_output_init_std: 0.00001
+
+joint_finetuning:
+  enabled: true
+  sfg_last_blocks: 2
+  train_fr_refiner: true
+  train_output_layer: true
+
+optimization:
+  learning_rate: 0.0001
+  parameter_groups:
+    - name: ferm
+      prefixes: [adapter.]
+      learning_rate: 0.0001
+    - name: fr_refiner
+      prefixes: [backbone.network.fr_refiner.]
+      learning_rate: 0.00001
+    - name: sfg_late
+      prefixes: [backbone.network.blocks.6., backbone.network.blocks.7., backbone.network.output_layer.]
+      learning_rate: 0.00001
+  betas: [0.9, 0.999]
+  weight_decay: 0.00001
+  max_epochs: 20
+  scheduler: cosine
+  warmup_epochs: 2
+  warmup_lr: 0.000001
+  min_lr: 0.000001
+  log_every: 10
+  precision: bf16
+  grad_clip: 1.0
+  ema:
+    enabled: true
+    decay: 0.999
+
+validation:
+  enabled: true
+  split: val_model
+  every_epochs: 1
+  max_batches: 32
+  batch_size: 8
+  num_workers: 4
+
+physics:
+  enabled: false
+  robust_scale: 0.05
+  tolerance: 0.1
+  gamma_nadv: 1.0
+  pool_sizes: [8, 16, 32]
+  alpha_mass: 0.25
+  lambda_train: 0.0
+
+artifacts:
+  root: artifacts/experiments
+  deterministic_name: pss_sdir_ferm_joint_stage5a
+  probabilistic_name: joint_finetuning
+  best_checkpoint_name: best_pss_sdir_joint_stage5a.pt
