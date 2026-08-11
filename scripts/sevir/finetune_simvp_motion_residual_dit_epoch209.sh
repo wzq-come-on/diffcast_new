@@ -3,7 +3,8 @@
 set -euo pipefail
 
 REPO_ROOT=${REPO_ROOT:-/test1/wzq/Weather/diffcast_new}
-PYTHON_BIN=${PYTHON_BIN:-/test1/wzq/envs/PhyRD/bin/python}
+# Match the environment that produced the epoch-209 Lightning checkpoint.
+PYTHON_BIN=${PYTHON_BIN:-/test1/wzq/envs/simvp/bin/python}
 DATA_PATH=${DATA_PATH:-/test1/wzq/data/sevir_5to20/sevir_vil_25frames_raw_384_diffcast_date_with_meta.h5}
 INITIAL_CHECKPOINT=${INITIAL_CHECKPOINT:-$REPO_ROOT/Exps_PL/simvp_temporal_residual_dit_sevir_sevir_date_simvp_temporal_residual_dit_joint_safe_ddp8_b16_20260806_r3/checkpoints/best_csi-epoch=209-step=97650-val_csi=0.31685.ckpt}
 RESIDUAL_STATS=${RESIDUAL_STATS:-$REPO_ROOT/artifacts/calibration/simvp_residual_stats_train_5to20_new_full.json}
