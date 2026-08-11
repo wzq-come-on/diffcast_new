@@ -2,8 +2,13 @@ from __future__ import annotations
 
 import argparse
 import json
+from pathlib import Path
+import sys
 
 import torch
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT))
 
 from models.probabilistic.motion_residual_dit import MotionResidualDiffusionModel
 from models.probabilistic.temporal_residual_dit import TemporalResidualDiffusionModel
@@ -24,6 +29,11 @@ def main() -> None:
     payload = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     hyperparameters = payload["hyper_parameters"]
     params = dict(hyperparameters["probabilistic_params"])
+    # Efficient SDPA is intentionally non-deterministic across separate
+    # forwards on H800. Use the deterministic attention path for an exact
+    # architecture-equivalence assertion; these switches contain no weights.
+    params["sdpa_backend"] = "math"
+    params["force_fp32_attention"] = True
     baseline = TemporalResidualDiffusionModel(5, 20, **params)
     motion = MotionResidualDiffusionModel(5, 20, **params, freeze_base_model=True)
     probabilistic_state = {
@@ -56,10 +66,18 @@ def main() -> None:
         enabled=device.type == "cuda",
     ):
         expected = baseline.diffusion.denoiser(noisy, timestep, history, trend)
+        expected_repeat = baseline.diffusion.denoiser(
+            noisy, timestep, history, trend
+        )
         actual = motion.diffusion.denoiser(noisy, timestep, history, trend)
+    baseline_repeat_error = float((expected - expected_repeat).abs().max())
     max_abs_error = float((expected - actual).abs().max())
-    if max_abs_error != 0.0:
-        raise RuntimeError(f"zero-init equivalence failed: {max_abs_error}")
+    if baseline_repeat_error != 0.0 or max_abs_error != 0.0:
+        raise RuntimeError(
+            "zero-init equivalence failed: "
+            f"baseline_repeat_error={baseline_repeat_error}, "
+            f"motion_error={max_abs_error}"
+        )
 
     trainable = {
         name: parameter.numel()
@@ -77,6 +95,7 @@ def main() -> None:
         "source_step": payload.get("global_step"),
         "probabilistic_shared_tensors": len(probabilistic_state),
         "new_motion_tensors": len(missing),
+        "baseline_repeat_max_abs_error": baseline_repeat_error,
         "zero_init_max_abs_error": max_abs_error,
         "trainable_motion_parameters": sum(trainable.values()),
     }, indent=2))
