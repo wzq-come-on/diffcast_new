@@ -5,7 +5,6 @@ from collections.abc import Callable
 from pathlib import Path
 
 import torch
-import torch.nn.functional as F
 
 from ..base import ProbabilisticModel
 from ..residual_diffusion.diffusion import GaussianResidualDiffusion
@@ -39,6 +38,8 @@ class TemporalResidualDiffusionModel(ProbabilisticModel):
         x0_clip_quantile: float | None = 0.995,
         high_frequency_loss_weight: float = 0.10,
         intensity_loss_weight: float = 0.05,
+        residual_loss_weight: float = 0.0,
+        aux_timestep_gate_power: float | None = None,
         intensity_threshold: float = 0.40,
         intensity_temperature: float = 0.08,
         **_: object,
@@ -51,8 +52,14 @@ class TemporalResidualDiffusionModel(ProbabilisticModel):
                 raise TypeError("residual statistics file must contain a JSON object")
             residual_center = statistics.get("center", residual_center)
             residual_scale = statistics.get("scale", residual_scale)
-        if high_frequency_loss_weight < 0 or intensity_loss_weight < 0:
+        if (
+            high_frequency_loss_weight < 0
+            or intensity_loss_weight < 0
+            or residual_loss_weight < 0
+        ):
             raise ValueError("auxiliary loss weights must be non-negative")
+        if aux_timestep_gate_power is not None and aux_timestep_gate_power < 0:
+            raise ValueError("aux_timestep_gate_power must be non-negative or null")
         if intensity_temperature <= 0:
             raise ValueError("intensity_temperature must be positive")
 
@@ -81,6 +88,12 @@ class TemporalResidualDiffusionModel(ProbabilisticModel):
         )
         self.high_frequency_loss_weight = float(high_frequency_loss_weight)
         self.intensity_loss_weight = float(intensity_loss_weight)
+        self.residual_loss_weight = float(residual_loss_weight)
+        self.aux_timestep_gate_power = (
+            None
+            if aux_timestep_gate_power is None
+            else float(aux_timestep_gate_power)
+        )
         self.intensity_threshold = float(intensity_threshold)
         self.intensity_temperature = float(intensity_temperature)
         self.diffusion_config = {
@@ -101,6 +114,8 @@ class TemporalResidualDiffusionModel(ProbabilisticModel):
             "x0_clip_quantile": x0_clip_quantile,
             "high_frequency_loss_weight": self.high_frequency_loss_weight,
             "intensity_loss_weight": self.intensity_loss_weight,
+            "residual_loss_weight": self.residual_loss_weight,
+            "aux_timestep_gate_power": self.aux_timestep_gate_power,
             "intensity_threshold": self.intensity_threshold,
             "intensity_temperature": self.intensity_temperature,
         }
@@ -115,6 +130,23 @@ class TemporalResidualDiffusionModel(ProbabilisticModel):
         )
         return high.reshape(batch, frames, channels, height, width)
 
+    @staticmethod
+    def _per_sample_mean(error: torch.Tensor) -> torch.Tensor:
+        return error.reshape(error.shape[0], -1).mean(dim=1)
+
+    def _auxiliary_gate(
+        self, timestep: torch.Tensor, reference: torch.Tensor
+    ) -> torch.Tensor:
+        """Gate x0-derived losses by the reliability of the reconstructed x0."""
+        if self.aux_timestep_gate_power is None:
+            return reference.new_ones(reference.shape[0])
+        alpha_bar = self.diffusion._extract(
+            self.diffusion.alphas_cumprod,
+            timestep,
+            reference.ndim,
+        )
+        return alpha_bar.flatten().pow(self.aux_timestep_gate_power)
+
     def training_loss(
         self,
         history: torch.Tensor,
@@ -124,25 +156,40 @@ class TemporalResidualDiffusionModel(ProbabilisticModel):
         residual = target - trend
         result = self.diffusion.training_loss(residual, history, trend)
         forecast = trend + result["clean_prediction"]
-        high_frequency_loss = F.l1_loss(
-            self._frame_high_pass(forecast),
-            self._frame_high_pass(target),
-        )
+        gate = self._auxiliary_gate(result["timestep"], forecast)
+        high_frequency_error = (
+            self._frame_high_pass(forecast) - self._frame_high_pass(target)
+        ).abs()
+        high_frequency_raw = high_frequency_error.mean()
+        high_frequency_loss = (
+            gate * self._per_sample_mean(high_frequency_error)
+        ).mean()
         strong_weight = 1.0 + torch.sigmoid(
             (target.detach() - self.intensity_threshold)
             / self.intensity_temperature
         )
-        intensity_loss = (
-            (forecast - target).abs() * strong_weight
-        ).mean()
+        intensity_error = (forecast - target).abs() * strong_weight
+        intensity_raw = intensity_error.mean()
+        intensity_loss = (gate * self._per_sample_mean(intensity_error)).mean()
+        normalized_target = self.diffusion.normalize_residual(residual)
+        residual_error = torch.sqrt(
+            (result["clean_prediction_normalized"] - normalized_target).square()
+            + 1e-6
+        )
+        residual_loss = (gate * self._per_sample_mean(residual_error)).mean()
         diffusion_loss = result["loss_gen"]
         result["loss_diffusion"] = diffusion_loss
         result["loss_high_frequency"] = high_frequency_loss
         result["loss_intensity"] = intensity_loss
+        result["loss_high_frequency_raw"] = high_frequency_raw
+        result["loss_intensity_raw"] = intensity_raw
+        result["loss_residual"] = residual_loss
+        result["aux_gate_mean"] = gate.mean()
         result["loss_gen"] = (
             diffusion_loss
             + self.high_frequency_loss_weight * high_frequency_loss
             + self.intensity_loss_weight * intensity_loss
+            + self.residual_loss_weight * residual_loss
         )
         # Joint DiffCast-style training consumes this explicit alias while the
         # residual-only trainer uses loss_gen.

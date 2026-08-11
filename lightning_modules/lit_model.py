@@ -12,6 +12,7 @@ import torch.nn.functional as F
 import pytorch_lightning as pl
 from models.factory import build_model
 from utils.metrics import Evaluator
+from utils.residual_regime_analysis import ResidualRegimeAnalyzer
 
 
 def _pair(size: int | tuple[int, int]) -> tuple[int, int]:
@@ -95,6 +96,7 @@ class LitDiffCast(pl.LightningModule):
         visual_save_fn=None,
         test_save_dir: str = "test_samples",
         test_save_limit: int = 8,
+        test_regime_analysis: bool = False,
         seed: int = 0,
         run_hparams: Optional[Dict[str, Any]] = None,
         visualization_version: str = "v2_history_prediction_gt_residual",
@@ -128,6 +130,7 @@ class LitDiffCast(pl.LightningModule):
         self.visual_save_fn = visual_save_fn
         self.test_save_dir = Path(test_save_dir)
         self.test_save_limit = int(test_save_limit)
+        self.test_regime_analysis = bool(test_regime_analysis)
         self.seed = int(seed)
         self.run_hparams = run_hparams or {}
         self.visualization_version = visualization_version
@@ -140,6 +143,7 @@ class LitDiffCast(pl.LightningModule):
         self._test_saved = 0
         self._test_seen = 0
         self._test_evaluator: Optional[Evaluator] = None
+        self._test_regime_analyzer: Optional[ResidualRegimeAnalyzer] = None
         img_h, img_w = _pair(img_size)
 
         self.model = build_model(
@@ -215,8 +219,17 @@ class LitDiffCast(pl.LightningModule):
                 value_scale=self.pixel_scale,
                 thresholds=self.thresholds,
             )
+            self._test_regime_analyzer = (
+                ResidualRegimeAnalyzer(
+                    value_scale=self.pixel_scale,
+                    thresholds=self.thresholds,
+                )
+                if self.test_regime_analysis
+                else None
+            )
         else:
             self._test_evaluator = None
+            self._test_regime_analyzer = None
 
     def _split_batch(self, batch: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         frames_in = batch[:, : self.frames_in]
@@ -336,6 +349,22 @@ class LitDiffCast(pl.LightningModule):
             T_out=self.frames_out,
         )
 
+        trend = None
+        if self.test_regime_analysis:
+            composer = getattr(self.model, "composer", None)
+            predict_trend = getattr(composer, "predict_trend", None)
+            if not callable(predict_trend):
+                raise RuntimeError(
+                    "test regime analysis requires a composed deterministic/probabilistic model"
+                )
+            with torch.no_grad():
+                trend = predict_trend(frames_in).detach().clamp(0.0, 1.0)
+            if trend.shape != frames_out.shape:
+                raise RuntimeError(
+                    "deterministic trend shape does not match test targets: "
+                    f"trend={tuple(trend.shape)}, target={tuple(frames_out.shape)}"
+                )
+
         pred = pred.detach().clamp(0.0, 1.0)
         frames_out = frames_out.detach().clamp(0.0, 1.0)
 
@@ -364,6 +393,9 @@ class LitDiffCast(pl.LightningModule):
         # Multi GPU after _gather_for_metric: [world_size * B, T, C, H, W]
         pred_all = self._gather_for_metric(pred)
         gt_all = self._gather_for_metric(frames_out)
+        trend_all = (
+            self._gather_for_metric(trend) if trend is not None else None
+        )
 
         hist_all = None
         # IMPORTANT for DDP:
@@ -384,11 +416,14 @@ class LitDiffCast(pl.LightningModule):
                 if pred_all.shape[0] > remain:
                     pred_all = pred_all[:remain]
                     gt_all = gt_all[:remain]
+                    if trend_all is not None:
+                        trend_all = trend_all[:remain]
                     if hist_all is not None:
                         hist_all = hist_all[:remain]
 
             pred_cpu = pred_all.detach().cpu()
             gt_cpu = gt_all.detach().cpu()
+            trend_cpu = None if trend_all is None else trend_all.detach().cpu()
             hist_cpu = None if hist_all is None else hist_all.detach().cpu()
 
             if pred_cpu.shape[0] > 0:
@@ -444,6 +479,14 @@ class LitDiffCast(pl.LightningModule):
                     gt_cpu.numpy(),
                     pred_cpu.numpy(),
                 )
+                if self._test_regime_analyzer is not None:
+                    if trend_cpu is None:
+                        raise RuntimeError("test regime analysis did not gather trend predictions")
+                    self._test_regime_analyzer.update(
+                        target=gt_cpu,
+                        prediction=pred_cpu,
+                        trend=trend_cpu,
+                    )
 
                 self._test_seen += int(pred_cpu.shape[0])
 
@@ -478,6 +521,17 @@ class LitDiffCast(pl.LightningModule):
                 json.dumps(result, indent=2, ensure_ascii=False),
                 encoding="utf-8",
             )
+            if self._test_regime_analyzer is not None:
+                regime_path = self.test_save_dir / "regime_analysis.json"
+                regime_path.write_text(
+                    json.dumps(
+                        self._test_regime_analyzer.summary(),
+                        indent=2,
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+                print(f"[TEST] regime analysis saved to: {regime_path}")
 
             print(f"[TEST] seen samples: {getattr(self, '_test_seen', 0)}")
             print(f"[TEST] metrics saved to: {metrics_path}")

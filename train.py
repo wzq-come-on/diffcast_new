@@ -34,7 +34,7 @@ def parse_args():
     p.add_argument("--loss_alpha", type=float, default=0.5, help="DiffCast loss weight: total = alpha * diffusion + (1-alpha) * deterministic.")
     p.add_argument("--timesteps", type=int, default=1000, help="Number of diffusion noise levels used during training.")
     p.add_argument("--sampling_timesteps", type=int, default=250, help="Number of DDIM denoising steps used during validation/test sampling.")
-    p.add_argument("--probabilistic", type=str, default="none", help="Probability head: none, diffcast, residual_diffusion, temporal_residual_dit, trajres_diffusion, rescasformer, udip, or universal_residual_diffusion.")
+    p.add_argument("--probabilistic", type=str, default="none", help="Probability head: none, diffcast, residual_diffusion, temporal_residual_dit, motion_residual_dit, trajres_diffusion, rescasformer, udip, or universal_residual_diffusion.")
     p.add_argument("--deterministic_params_json", type=str, default="{}", help="JSON object forwarded to a migrated deterministic model.")
     p.add_argument("--probabilistic_params_json", type=str, default="{}", help="JSON object forwarded to the selected probabilistic model.")
     p.add_argument("--deterministic_checkpoint", type=str, default=None, help="Optional deterministic checkpoint used to initialize a migrated probabilistic run.")
@@ -104,9 +104,23 @@ def parse_args():
     p.add_argument("--exp_note", type=str, default="debug")
     p.add_argument("--resume", type=str, default=None, help="Path to .ckpt for resume/test.")
     p.add_argument("--weights", type=str, default=None, help="Load a native weights checkpoint, then start with a fresh optimizer or run --test.")
+    p.add_argument(
+        "--initialize_from_checkpoint",
+        type=str,
+        default=None,
+        help=(
+            "Initialize a motion_residual_dit run from a compatible Lightning "
+            "checkpoint while starting a fresh optimizer."
+        ),
+    )
     p.add_argument("--test", action="store_true", help="Only run test from --resume or --weights checkpoint.")
     p.add_argument("--test_save_limit", type=int, default=16, help="Number of test samples to visualize.")
     p.add_argument("--test_save_dir", type=str, default=None, help="Directory for test visualizations and metrics.json.")
+    p.add_argument(
+        "--test_regime_analysis",
+        action="store_true",
+        help="Write test-time deterministic-vs-residual-DiT intensity and high-frequency diagnostics.",
+    )
     p.add_argument("--visualization_version", type=str, default="v2_history_prediction_gt_residual")
     p.add_argument("--summary_interval_steps", type=int, default=100, help="Write run_summary.json every N optimizer steps.")
     p.add_argument("--skip_flops_profile", action="store_true", help="Skip the one-time diagnostic FLOPs profile.")
@@ -146,8 +160,28 @@ def validate_args(args) -> None:
         raise ValueError("--joint_warmup_epochs requires --joint_training")
     if args.probabilistic_sampling_steps <= 0:
         raise ValueError("--probabilistic_sampling_steps must be positive")
-    if args.resume and args.weights:
-        raise ValueError("Use either --resume or --weights, not both")
+    initialization_sources = (
+        args.resume,
+        args.weights,
+        args.deterministic_checkpoint,
+        args.initialize_from_checkpoint,
+    )
+    if sum(value is not None for value in initialization_sources) > 1:
+        raise ValueError(
+            "Use only one of --resume, --weights, --deterministic_checkpoint, "
+            "or --initialize_from_checkpoint"
+        )
+    if args.initialize_from_checkpoint:
+        if args.probabilistic != "motion_residual_dit":
+            raise ValueError(
+                "--initialize_from_checkpoint currently requires "
+                "--probabilistic motion_residual_dit"
+            )
+        if args.test:
+            raise ValueError(
+                "--initialize_from_checkpoint starts a fresh fine-tuning run; "
+                "use --resume to test a completed motion checkpoint"
+            )
     if args.deterministic_lr is not None and args.deterministic_lr <= 0:
         raise ValueError("--deterministic_lr must be positive")
     if args.probabilistic_lr is not None and args.probabilistic_lr <= 0:
@@ -337,6 +371,40 @@ def load_native_weights(lit_model: pl.LightningModule, checkpoint_path: str) -> 
     return payload
 
 
+def load_motion_finetune_checkpoint(
+    lit_model: pl.LightningModule,
+    checkpoint_path: str,
+) -> dict[str, object]:
+    """Load every shared tensor and allow only newly added motion parameters."""
+
+    payload = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    if not isinstance(payload, dict) or not isinstance(payload.get("state_dict"), dict):
+        raise TypeError("initialization checkpoint must be a Lightning state_dict")
+    state = payload["state_dict"]
+    missing, unexpected = lit_model.load_state_dict(state, strict=False)
+    allowed_markers = (".motion_encoder.", ".motion_fusers.")
+    invalid_missing = [
+        key for key in missing if not any(marker in key for marker in allowed_markers)
+    ]
+    if invalid_missing or unexpected:
+        raise RuntimeError(
+            "motion checkpoint initialization was not exact: "
+            f"invalid_missing={invalid_missing[:8]}, unexpected={list(unexpected)[:8]}"
+        )
+    rank_zero_info(
+        "Initialized motion_residual_dit from compatible Lightning checkpoint "
+        f"{checkpoint_path}; shared_tensors={len(state)}, "
+        f"new_motion_tensors={len(missing)}, source_epoch={payload.get('epoch')}, "
+        f"source_step={payload.get('global_step')}"
+    )
+    return {
+        "source_epoch": payload.get("epoch"),
+        "source_step": payload.get("global_step"),
+        "shared_tensors": len(state),
+        "new_motion_tensors": len(missing),
+    }
+
+
 def load_deterministic_checkpoint(lit_model: pl.LightningModule, checkpoint_path: str) -> None:
     """Load either a migrated wrapper checkpoint or a bare deterministic state dict."""
     loader = getattr(lit_model.model, "load_deterministic_checkpoint", None)
@@ -493,6 +561,7 @@ def main():
         visual_save_fn=dm.visual_save_fn,
         test_save_dir=test_save_dir,
         test_save_limit=args.test_save_limit,
+        test_regime_analysis=args.test_regime_analysis,
         seed=args.seed,
         run_hparams=vars(args),
         visualization_version=args.visualization_version,
@@ -510,14 +579,11 @@ def main():
     )
 
     if args.deterministic_checkpoint:
-        if args.resume or args.weights:
-            raise ValueError(
-                "Use only one of --resume, --weights, or "
-                "--deterministic_checkpoint."
-            )
         load_deterministic_checkpoint(lit_model, args.deterministic_checkpoint)
     if args.weights:
         load_native_weights(lit_model, args.weights)
+    if args.initialize_from_checkpoint:
+        load_motion_finetune_checkpoint(lit_model, args.initialize_from_checkpoint)
 
     if args.test:
         callbacks = []
@@ -599,7 +665,7 @@ def main():
                     if args.probabilistic not in {"", "none"}
                     else None
                 ),
-                resume_path=args.resume,
+        resume_path=args.resume or args.initialize_from_checkpoint,
                 summary_interval_steps=args.summary_interval_steps,
                 profile_flops=not args.skip_flops_profile,
             ),
@@ -662,7 +728,9 @@ def main():
             trainer.test(lit_model, datamodule=dm, ckpt_path=None)
         return
 
-    if args.resume is not None and Path(args.resume).suffix.lower() in {".pt", ".pth"}:
+    if args.initialize_from_checkpoint is not None:
+        trainer.fit(lit_model, datamodule=dm, ckpt_path=None)
+    elif args.resume is not None and Path(args.resume).suffix.lower() in {".pt", ".pth"}:
         if args.probabilistic != "diffcast":
             raise ValueError(
                 "Migrated probabilistic training resumes from Lightning .ckpt files. "

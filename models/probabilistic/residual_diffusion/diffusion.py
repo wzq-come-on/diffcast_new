@@ -261,9 +261,24 @@ class GaussianResidualDiffusion(nn.Module):
             self.diffusion_steps - 1, 0, sampling_steps, device=deterministic.device
         ).round().long()
         schedule = torch.unique_consecutive(schedule)
+        prepare_condition = getattr(self.denoiser, "prepare_sampling_condition", None)
+        precomputed_condition = (
+            prepare_condition(history, deterministic)
+            if callable(prepare_condition)
+            else None
+        )
         for position, scalar_time in enumerate(schedule):
             timestep = scalar_time.expand(history.shape[0])
-            model_output = self.denoiser(noisy, timestep, history, deterministic)
+            if precomputed_condition is None:
+                model_output = self.denoiser(noisy, timestep, history, deterministic)
+            else:
+                model_output = self.denoiser(
+                    noisy,
+                    timestep,
+                    history,
+                    deterministic,
+                    precomputed_condition=precomputed_condition,
+                )
             clean = self._stabilize_x0(self.predict_x0(noisy, model_output, timestep))
             if guidance is not None:
                 # Physics guidance operates in the original residual domain.
