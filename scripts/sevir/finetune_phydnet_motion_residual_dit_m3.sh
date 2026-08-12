@@ -8,6 +8,7 @@ set -euo pipefail
 REPO_ROOT=${REPO_ROOT:-/test1/wzq/Weather/diffcast_new}
 PYTHON_BIN=${PYTHON_BIN:-/test1/wzq/envs/simvp/bin/python}
 DATA_PATH=${DATA_PATH:-/test1/wzq/data/sevir_5to20/sevir_vil_25frames_raw_384_diffcast_date_with_meta.h5}
+PHYDNET_ROOT=${PHYDNET_ROOT:-/test1/wzq/Weather/PhyDNet}
 INITIAL_WEIGHTS=${INITIAL_WEIGHTS:-$REPO_ROOT/artifacts/legacy_checkpoints/native/experiments/phydnet_external_newdata_temporal_residual_dit_frozen_ddp8_b32_newdata_fresh/20260801_122209/checkpoints/checkpoint_best_epoch195_step45240.weights.ckpt}
 RESIDUAL_STATS=${RESIDUAL_STATS:-$REPO_ROOT/artifacts/calibration/phydnet_residual_stats_train_5to20.json}
 DEVICES=${DEVICES:-0,1,2,3}
@@ -25,6 +26,7 @@ LOG_PATH=${LOG_PATH:-$REPO_ROOT/artifacts/runs/$EXP_NOTE.log}
 cd "$REPO_ROOT"
 [[ -x "$PYTHON_BIN" ]] || { echo "Python not found: $PYTHON_BIN"; exit 1; }
 [[ -f "$DATA_PATH" ]] || { echo "Data not found: $DATA_PATH"; exit 1; }
+[[ -f "$PHYDNET_ROOT/models/phydnet_sevir.py" ]] || { echo "PhyDNet source not found: $PHYDNET_ROOT"; exit 1; }
 [[ -f "$INITIAL_WEIGHTS" ]] || { echo "Weights not found: $INITIAL_WEIGHTS"; exit 1; }
 [[ -f "$RESIDUAL_STATS" ]] || { echo "Residual stats not found: $RESIDUAL_STATS"; exit 1; }
 mkdir -p "$(dirname "$LOG_PATH")"
@@ -33,6 +35,7 @@ exec "$PYTHON_BIN" train.py \
   --dataset sevir \
   --data_path "$DATA_PATH" \
   --backbone phydnet_external \
+  --deterministic_params_json "{\"root\":\"$PHYDNET_ROOT\",\"model_resolution\":128}" \
   --probabilistic motion_residual_dit \
   --seq_len 25 \
   --frames_in 5 \
