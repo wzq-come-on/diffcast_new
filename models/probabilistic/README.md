@@ -39,5 +39,8 @@ branch in the trainer.
 history and the deterministic trend, encodes them once per sample, and injects
 them through zero-initialized AdaLN adapters after temporal DiT blocks. With a
 compatible Temporal Residual DiT checkpoint loaded, its initial output is
-exactly unchanged. `freeze_base_model: true` trains only the motion encoder and
-adapters, which is the recommended first-stage fine-tuning protocol.
+exactly unchanged. `freeze_base_model: true, unfreeze_dit_blocks: 0` trains only
+the motion encoder and adapters. For the M3 protocol, keep the backbone and
+high-frequency head frozen while setting `unfreeze_dit_blocks` to the final 2–3
+Temporal DiT blocks; `motion_adapter_lr` and `dit_finetune_lr` keep the newly
+initialized adapters and restored DiT weights on separate learning rates.

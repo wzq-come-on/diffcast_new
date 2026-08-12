@@ -63,6 +63,24 @@ def test_adapter_only_mode_and_motion_gradient() -> None:
     )
 
 
+def test_motion_m3_unfreezes_only_the_requested_dit_tail() -> None:
+    model = MotionResidualDiffusionModel(
+        2,
+        4,
+        **COMMON,
+        unfreeze_dit_blocks=1,
+        motion_adapter_lr=1e-4,
+        dit_finetune_lr=1e-5,
+    )
+    denoiser = model.diffusion.denoiser
+    assert not any(parameter.requires_grad for parameter in denoiser.blocks[0].parameters())
+    assert all(parameter.requires_grad for parameter in denoiser.blocks[1].parameters())
+    assert not any(parameter.requires_grad for parameter in denoiser.high_frequency_head.parameters())
+    groups = model.optimizer_parameter_groups(default_lr=3e-4)
+    assert [group["name"] for group in groups] == ["motion_adapter", "dit_tail"]
+    assert [group["lr"] for group in groups] == [1e-4, 1e-5]
+
+
 def test_ddim_reuses_one_motion_encoding() -> None:
     model = MotionResidualDiffusionModel(2, 4, **COMMON).eval()
     calls = 0

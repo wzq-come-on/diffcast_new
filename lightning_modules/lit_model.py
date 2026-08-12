@@ -541,10 +541,18 @@ class LitDiffCast(pl.LightningModule):
         optimizer_parameters: list[torch.nn.Parameter] | list[dict[str, Any]]
         composer = getattr(self.model, "composer", None)
         deterministic_model = getattr(self.model, "model", None)
+        probabilistic_model = (
+            getattr(composer, "probabilistic", None) if composer is not None else None
+        )
         custom_groups = getattr(
             deterministic_model, "optimizer_parameter_groups", None
         )
-        if (
+        probabilistic_groups = getattr(
+            probabilistic_model, "optimizer_parameter_groups", None
+        )
+        if callable(probabilistic_groups):
+            optimizer_parameters = probabilistic_groups(self.lr)
+        elif (
             callable(custom_groups)
             and self.deterministic_lr is None
             and self.probabilistic_lr is None
