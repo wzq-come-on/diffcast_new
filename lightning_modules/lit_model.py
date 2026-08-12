@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import random
+import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -12,6 +13,7 @@ import torch.nn.functional as F
 import pytorch_lightning as pl
 from models.factory import build_model
 from utils.metrics import Evaluator
+from utils.residual_regime_analysis import ResidualRegimeAnalyzer
 
 
 def _pair(size: int | tuple[int, int]) -> tuple[int, int]:
@@ -95,6 +97,7 @@ class LitDiffCast(pl.LightningModule):
         visual_save_fn=None,
         test_save_dir: str = "test_samples",
         test_save_limit: int = 8,
+        test_regime_analysis: bool = False,
         seed: int = 0,
         run_hparams: Optional[Dict[str, Any]] = None,
         visualization_version: str = "v2_history_prediction_gt_residual",
@@ -109,6 +112,13 @@ class LitDiffCast(pl.LightningModule):
         deterministic_lr: Optional[float] = None,
         probabilistic_lr: Optional[float] = None,
         joint_warmup_epochs: int = 0,
+        torch_compile_enabled: bool = False,
+        torch_compile_backend: str = "inductor",
+        torch_compile_mode: str = "default",
+        torch_compile_scope: str = "auto",
+        torch_compile_fullgraph: bool = False,
+        torch_compile_dynamic: bool = False,
+        inference_timing_warmup_batches: int = 5,
     ) -> None:
         super().__init__()
         self.save_hyperparameters(ignore=["visual_save_fn", "run_hparams"])
@@ -128,6 +138,7 @@ class LitDiffCast(pl.LightningModule):
         self.visual_save_fn = visual_save_fn
         self.test_save_dir = Path(test_save_dir)
         self.test_save_limit = int(test_save_limit)
+        self.test_regime_analysis = bool(test_regime_analysis)
         self.seed = int(seed)
         self.run_hparams = run_hparams or {}
         self.visualization_version = visualization_version
@@ -135,11 +146,21 @@ class LitDiffCast(pl.LightningModule):
         self.probabilistic_lr = probabilistic_lr
         self.joint_training_requested = bool(joint_training)
         self.joint_warmup_epochs = int(joint_warmup_epochs)
+        self.torch_compile_enabled = bool(torch_compile_enabled)
+        self.torch_compile_backend = str(torch_compile_backend)
+        self.torch_compile_mode = str(torch_compile_mode)
+        self.torch_compile_scope = str(torch_compile_scope)
+        self.torch_compile_fullgraph = bool(torch_compile_fullgraph)
+        self.torch_compile_dynamic = bool(torch_compile_dynamic)
+        self.inference_timing_warmup_batches = max(
+            0, int(inference_timing_warmup_batches)
+        )
         if self.joint_warmup_epochs < 0:
             raise ValueError("joint_warmup_epochs must be non-negative")
         self._test_saved = 0
         self._test_seen = 0
         self._test_evaluator: Optional[Evaluator] = None
+        self._test_regime_analyzer: Optional[ResidualRegimeAnalyzer] = None
         img_h, img_w = _pair(img_size)
 
         self.model = build_model(
@@ -161,6 +182,64 @@ class LitDiffCast(pl.LightningModule):
             probabilistic_loss_weight=probabilistic_loss_weight,
             probabilistic_sampling_steps=probabilistic_sampling_steps,
         )
+        self._eager_predict = self.model.predict
+        self._predict_callable = self._eager_predict
+        resolved_compile_scope = self.torch_compile_scope
+        if resolved_compile_scope == "auto":
+            resolved_compile_scope = (
+                "phydnet_blocks"
+                if self.model.__class__.__name__ == "PhyDNet_Model"
+                else "predict"
+            )
+        self._compile_runtime: Dict[str, Any] = {
+            "enabled": self.torch_compile_enabled,
+            "backend": self.torch_compile_backend if self.torch_compile_enabled else None,
+            "mode": self.torch_compile_mode if self.torch_compile_enabled else None,
+            "requested_scope": self.torch_compile_scope,
+            "resolved_scope": resolved_compile_scope if self.torch_compile_enabled else None,
+            "fullgraph": self.torch_compile_fullgraph,
+            "dynamic": self.torch_compile_dynamic,
+            "status": "disabled",
+        }
+        if self.torch_compile_enabled:
+            if not hasattr(torch, "compile"):
+                raise RuntimeError("--torch_compile requires PyTorch 2.0 or newer")
+            compile_kwargs = {
+                "backend": self.torch_compile_backend,
+                "mode": self.torch_compile_mode,
+                "fullgraph": self.torch_compile_fullgraph,
+                "dynamic": self.torch_compile_dynamic,
+            }
+            if resolved_compile_scope == "phydnet_blocks":
+                safe_classes = {
+                    "encoder_E",
+                    "encoder_specific",
+                    "decoder_specific",
+                    "decoder_D",
+                    "PhyCell_Cell",
+                    "PhyD_ConvLSTM_Cell",
+                }
+                compiled_names = []
+                for module_name, module in self.model.named_modules():
+                    if module.__class__.__name__ not in safe_classes:
+                        continue
+                    module.forward = torch.compile(module.forward, **compile_kwargs)
+                    compiled_names.append(module_name or module.__class__.__name__)
+                if not compiled_names:
+                    raise RuntimeError(
+                        "--torch_compile_scope phydnet_blocks found no supported modules"
+                    )
+                self._compile_runtime["compiled_module_count"] = len(compiled_names)
+                self._compile_runtime["compiled_modules"] = compiled_names
+                self._compile_runtime["status"] = "wrapped_lazy_phydnet_blocks"
+            elif resolved_compile_scope == "predict":
+                self._predict_callable = torch.compile(
+                    self._eager_predict,
+                    **compile_kwargs,
+                )
+                self._compile_runtime["status"] = "wrapped_lazy_predict"
+            else:
+                raise ValueError(f"unknown torch compile scope: {resolved_compile_scope}")
         # Keep deterministic parameters in the optimizer from the beginning,
         # but detach their trajectory during residual warm-up.  This avoids an
         # optimizer/scheduler reset when the end-to-end phase begins.
@@ -169,6 +248,30 @@ class LitDiffCast(pl.LightningModule):
             if not callable(setter):
                 raise RuntimeError("joint warm-up requires a migrated probabilistic model")
             setter(False)
+
+    def _predict(
+        self,
+        *,
+        frames_in: torch.Tensor,
+        frames_gt: Optional[torch.Tensor] = None,
+        compute_loss: bool = False,
+    ):
+        """Single dispatch point shared by eager and torch.compile execution."""
+        try:
+            result = self._predict_callable(
+                frames_in=frames_in,
+                frames_gt=frames_gt,
+                compute_loss=compute_loss,
+                T_out=self.frames_out,
+            )
+        except Exception as error:
+            if self.torch_compile_enabled:
+                self._compile_runtime["status"] = "failed"
+                self._compile_runtime["error"] = f"{type(error).__name__}: {error}"
+            raise
+        if self.torch_compile_enabled:
+            self._compile_runtime["status"] = "executed"
+        return result
 
     def on_fit_start(self) -> None:
         _set_device_attr_for_stateful_modules(self.model, self.device)
@@ -208,6 +311,9 @@ class LitDiffCast(pl.LightningModule):
         _set_device_attr_for_stateful_modules(self.model, self.device)
         self._test_saved = 0
         self._test_seen = 0
+        self._test_inference_seconds = 0.0
+        self._test_inference_batches = 0
+        self._test_inference_samples = 0
         if self.trainer.is_global_zero:
             self.test_save_dir.mkdir(parents=True, exist_ok=True)
             self._test_evaluator = Evaluator(
@@ -215,8 +321,17 @@ class LitDiffCast(pl.LightningModule):
                 value_scale=self.pixel_scale,
                 thresholds=self.thresholds,
             )
+            self._test_regime_analyzer = (
+                ResidualRegimeAnalyzer(
+                    value_scale=self.pixel_scale,
+                    thresholds=self.thresholds,
+                )
+                if self.test_regime_analysis
+                else None
+            )
         else:
             self._test_evaluator = None
+            self._test_regime_analyzer = None
 
     def _split_batch(self, batch: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         frames_in = batch[:, : self.frames_in]
@@ -250,11 +365,10 @@ class LitDiffCast(pl.LightningModule):
 
     def training_step(self, batch: torch.Tensor, batch_idx: int) -> torch.Tensor:
         frames_in, frames_out = self._split_batch(batch)
-        _, loss = self.model.predict(
+        _, loss = self._predict(
             frames_in=frames_in,
             frames_gt=frames_out,
             compute_loss=True,
-            T_out=self.frames_out,
         )
         if loss is None:
             raise RuntimeError("model.predict(..., compute_loss=True) returned None")
@@ -279,11 +393,10 @@ class LitDiffCast(pl.LightningModule):
         frames_in, frames_out = self._split_batch(batch)
 
         if self.val_mode == "loss":
-            _, loss = self.model.predict(
+            _, loss = self._predict(
                 frames_in=frames_in,
                 frames_gt=frames_out,
                 compute_loss=True,
-                T_out=self.frames_out,
             )
             if loss is None:
                 raise RuntimeError("Validation loss is None")
@@ -294,16 +407,15 @@ class LitDiffCast(pl.LightningModule):
         # Keep a validation v-loss alongside sampled CSI.  It is never used to
         # claim test performance, but it gives a separately restorable
         # best-loss checkpoint and detects silent diffusion degradation.
-        _, val_loss = self.model.predict(
+        _, val_loss = self._predict(
             frames_in=frames_in,
             frames_gt=frames_out,
             compute_loss=True,
-            T_out=self.frames_out,
         )
         if val_loss is None:
             raise RuntimeError("Validation loss is None")
         self._raise_if_nonfinite(val_loss, name="validation loss")
-        pred, _ = self.model.predict(frames_in=frames_in, compute_loss=False, T_out=self.frames_out)
+        pred, _ = self._predict(frames_in=frames_in, compute_loss=False)
         val_mse = F.mse_loss(pred, frames_out)
         val_csi = _mean_csi(pred, frames_out, self.pixel_scale, self.thresholds)
 
@@ -330,11 +442,33 @@ class LitDiffCast(pl.LightningModule):
         """
         frames_in, frames_out = self._split_batch(batch)
 
-        pred, _ = self.model.predict(
-            frames_in=frames_in,
-            compute_loss=False,
-            T_out=self.frames_out,
-        )
+        if frames_in.device.type == "cuda":
+            torch.cuda.synchronize(frames_in.device)
+        inference_start = time.perf_counter()
+        pred, _ = self._predict(frames_in=frames_in, compute_loss=False)
+        if frames_in.device.type == "cuda":
+            torch.cuda.synchronize(frames_in.device)
+        inference_elapsed = time.perf_counter() - inference_start
+        if batch_idx >= self.inference_timing_warmup_batches:
+            self._test_inference_seconds += inference_elapsed
+            self._test_inference_batches += 1
+            self._test_inference_samples += int(frames_in.shape[0])
+
+        trend = None
+        if self.test_regime_analysis:
+            composer = getattr(self.model, "composer", None)
+            predict_trend = getattr(composer, "predict_trend", None)
+            if not callable(predict_trend):
+                raise RuntimeError(
+                    "test regime analysis requires a composed deterministic/probabilistic model"
+                )
+            with torch.no_grad():
+                trend = predict_trend(frames_in).detach().clamp(0.0, 1.0)
+            if trend.shape != frames_out.shape:
+                raise RuntimeError(
+                    "deterministic trend shape does not match test targets: "
+                    f"trend={tuple(trend.shape)}, target={tuple(frames_out.shape)}"
+                )
 
         pred = pred.detach().clamp(0.0, 1.0)
         frames_out = frames_out.detach().clamp(0.0, 1.0)
@@ -364,6 +498,9 @@ class LitDiffCast(pl.LightningModule):
         # Multi GPU after _gather_for_metric: [world_size * B, T, C, H, W]
         pred_all = self._gather_for_metric(pred)
         gt_all = self._gather_for_metric(frames_out)
+        trend_all = (
+            self._gather_for_metric(trend) if trend is not None else None
+        )
 
         hist_all = None
         # IMPORTANT for DDP:
@@ -384,11 +521,14 @@ class LitDiffCast(pl.LightningModule):
                 if pred_all.shape[0] > remain:
                     pred_all = pred_all[:remain]
                     gt_all = gt_all[:remain]
+                    if trend_all is not None:
+                        trend_all = trend_all[:remain]
                     if hist_all is not None:
                         hist_all = hist_all[:remain]
 
             pred_cpu = pred_all.detach().cpu()
             gt_cpu = gt_all.detach().cpu()
+            trend_cpu = None if trend_all is None else trend_all.detach().cpu()
             hist_cpu = None if hist_all is None else hist_all.detach().cpu()
 
             if pred_cpu.shape[0] > 0:
@@ -444,6 +584,14 @@ class LitDiffCast(pl.LightningModule):
                     gt_cpu.numpy(),
                     pred_cpu.numpy(),
                 )
+                if self._test_regime_analyzer is not None:
+                    if trend_cpu is None:
+                        raise RuntimeError("test regime analysis did not gather trend predictions")
+                    self._test_regime_analyzer.update(
+                        target=gt_cpu,
+                        prediction=pred_cpu,
+                        trend=trend_cpu,
+                    )
 
                 self._test_seen += int(pred_cpu.shape[0])
 
@@ -470,14 +618,58 @@ class LitDiffCast(pl.LightningModule):
         return test_mse
 
     def on_test_epoch_end(self) -> None:
+        timing = torch.tensor(
+            [
+                self._test_inference_seconds,
+                float(self._test_inference_batches),
+                float(self._test_inference_samples),
+            ],
+            device=self.device,
+            dtype=torch.float64,
+        )
+        if dist.is_available() and dist.is_initialized():
+            dist.all_reduce(timing, op=dist.ReduceOp.SUM)
         if self.trainer.is_global_zero and self._test_evaluator is not None:
             result = self._test_evaluator.done()
+            measured_seconds, measured_batches, measured_samples = timing.tolist()
+            runtime = {
+                "model_inference_only": True,
+                "world_size": int(self.trainer.world_size),
+                "batch_size_per_rank": int(getattr(self.trainer.datamodule, "batch_size", 0)),
+                "warmup_batches_per_rank": self.inference_timing_warmup_batches,
+                "measured_batches_across_ranks": int(measured_batches),
+                "measured_samples_across_ranks": int(measured_samples),
+                "summed_inference_time_sec_across_ranks": round(measured_seconds, 6),
+                "mean_batch_inference_time_sec": (
+                    round(measured_seconds / measured_batches, 6)
+                    if measured_batches > 0
+                    else None
+                ),
+                "mean_sample_inference_time_sec": (
+                    round(measured_seconds / measured_samples, 6)
+                    if measured_samples > 0
+                    else None
+                ),
+            }
+            result["runtime"] = runtime
+            result["torch_compile"] = dict(self._compile_runtime)
 
             metrics_path = self.test_save_dir / "metrics.json"
             metrics_path.write_text(
                 json.dumps(result, indent=2, ensure_ascii=False),
                 encoding="utf-8",
             )
+            if self._test_regime_analyzer is not None:
+                regime_path = self.test_save_dir / "regime_analysis.json"
+                regime_path.write_text(
+                    json.dumps(
+                        self._test_regime_analyzer.summary(),
+                        indent=2,
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+                print(f"[TEST] regime analysis saved to: {regime_path}")
 
             print(f"[TEST] seen samples: {getattr(self, '_test_seen', 0)}")
             print(f"[TEST] metrics saved to: {metrics_path}")
@@ -487,10 +679,18 @@ class LitDiffCast(pl.LightningModule):
         optimizer_parameters: list[torch.nn.Parameter] | list[dict[str, Any]]
         composer = getattr(self.model, "composer", None)
         deterministic_model = getattr(self.model, "model", None)
+        probabilistic_model = (
+            getattr(composer, "probabilistic", None) if composer is not None else None
+        )
         custom_groups = getattr(
             deterministic_model, "optimizer_parameter_groups", None
         )
-        if (
+        probabilistic_groups = getattr(
+            probabilistic_model, "optimizer_parameter_groups", None
+        )
+        if callable(probabilistic_groups):
+            optimizer_parameters = probabilistic_groups(self.lr)
+        elif (
             callable(custom_groups)
             and self.deterministic_lr is None
             and self.probabilistic_lr is None

@@ -11,6 +11,8 @@ BATCH_SIZE=${BATCH_SIZE:-4}
 NUM_WORKERS=${NUM_WORKERS:-8}
 SEED=${SEED:-0}
 TEST_SAVE_DIR=${TEST_SAVE_DIR:-/test1/wzq/Weather/diffcast_new/test_outputs/sevir_date_diff_simvp_new_full}
+TEST_SAVE_LIMIT=${TEST_SAVE_LIMIT:-16}
+SAMPLING_STEPS=${SAMPLING_STEPS:-250}
 
 cd "$REPO_ROOT"
 [[ -x "$PYTHON_BIN" ]] || { echo "Python not found: $PYTHON_BIN"; exit 1; }
@@ -32,11 +34,11 @@ exec "$PYTHON_BIN" train.py \
   --img_size 128 \
   --batch_size "$BATCH_SIZE" \
   --timesteps 1000 \
-  --sampling_timesteps 250 \
+  --sampling_timesteps "$SAMPLING_STEPS" \
   --loss_alpha 0.5 \
   --num_workers "$NUM_WORKERS" \
   --devices "$DEVICES" \
   --precision 32 \
   --seed "$SEED" \
-  --test_save_limit 16 \
+  --test_save_limit "$TEST_SAVE_LIMIT" \
   --test_save_dir "$TEST_SAVE_DIR"

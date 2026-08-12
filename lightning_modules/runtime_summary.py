@@ -10,6 +10,7 @@ attention matrix products.
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from collections import defaultdict
@@ -152,6 +153,22 @@ def _model_components(model: nn.Module) -> tuple[nn.Module, nn.Module | None]:
     return model, None
 
 
+def _forecast_forward(module: nn.Module, history: torch.Tensor, frames_out: int) -> Any:
+    """Run the deterministic inference path across native and migrated backbones."""
+    inference = getattr(module, "inference", None)
+    if callable(inference):
+        return inference(history)
+    predict = getattr(module, "predict", None)
+    if callable(predict):
+        output = predict(
+            frames_in=history,
+            compute_loss=False,
+            T_out=frames_out,
+        )
+        return output[0] if isinstance(output, tuple) else output
+    return module(history)
+
+
 class RunSummaryCallback(pl.Callback):
     """Persist model, FLOPs, timing, and GPU-hour metadata on rank zero."""
 
@@ -169,6 +186,8 @@ class RunSummaryCallback(pl.Callback):
         resume_path: str | None,
         summary_interval_steps: int = 100,
         profile_flops: bool = True,
+        timing_warmup_steps: int = 10,
+        timing_sync_cuda: bool = False,
     ) -> None:
         super().__init__()
         self.summary_path = Path(summary_path)
@@ -185,6 +204,8 @@ class RunSummaryCallback(pl.Callback):
         self.resume_path = str(resume_path) if resume_path else None
         self.summary_interval_steps = max(1, int(summary_interval_steps))
         self.profile_flops = bool(profile_flops)
+        self.timing_warmup_steps = max(0, int(timing_warmup_steps))
+        self.timing_sync_cuda = bool(timing_sync_cuda)
         self._summary: dict[str, Any] = {}
         self._session_wall_start = 0.0
         self._batch_start = 0.0
@@ -193,6 +214,10 @@ class RunSummaryCallback(pl.Callback):
         self._previous_active_seconds = 0.0
         self._last_written_step = -1
         self._session_start_step = 0
+        self._session_batch_count = 0
+        self._timed_train_seconds = 0.0
+        self._timed_train_batches = 0
+        self._current_batch_timed = False
 
     @staticmethod
     def _is_global_zero(trainer: pl.Trainer) -> bool:
@@ -248,6 +273,45 @@ class RunSummaryCallback(pl.Callback):
                 "resumed_from_checkpoint": bool(self.resume_path),
             }
         )
+        mean_step_seconds = (
+            self._timed_train_seconds / self._timed_train_batches
+            if self._timed_train_batches > 0
+            else None
+        )
+        raw_batches = getattr(trainer, "num_training_batches", None)
+        steps_per_epoch = None
+        try:
+            raw_value = float(raw_batches)
+            if math.isfinite(raw_value) and raw_value > 0:
+                steps_per_epoch = int(math.ceil(raw_value))
+        except (TypeError, ValueError):
+            pass
+        target_epochs = int(self.experiment.get("max_epochs", 200) or 200)
+        epoch_seconds = (
+            mean_step_seconds * steps_per_epoch
+            if mean_step_seconds is not None and steps_per_epoch is not None
+            else None
+        )
+        training.update(
+            {
+                "timing_warmup_steps": self.timing_warmup_steps,
+                "timing_sync_cuda": self.timing_sync_cuda,
+                "timed_train_batches": self._timed_train_batches,
+                "mean_train_step_time_sec": (
+                    round(mean_step_seconds, 6) if mean_step_seconds is not None else None
+                ),
+                "train_steps_per_epoch": steps_per_epoch,
+                "estimated_train_epoch_time_sec": (
+                    round(epoch_seconds, 3) if epoch_seconds is not None else None
+                ),
+                "estimated_total_train_epochs": target_epochs,
+                "estimated_total_train_time_sec": (
+                    round(epoch_seconds * target_epochs, 3)
+                    if epoch_seconds is not None
+                    else None
+                ),
+            }
+        )
         if error:
             training["exception"] = error
         self._atomic_write()
@@ -295,6 +359,16 @@ class RunSummaryCallback(pl.Callback):
             model = getattr(pl_module, "model", pl_module)
             deterministic, probabilistic = _model_components(model)
             device = pl_module.device
+            # Native PhyDNet stores a custom ``device`` attribute and creates
+            # recurrent hidden tensors from it. Callback hooks run before the
+            # LightningModule on_fit_start hook, so align those attributes here
+            # before the diagnostic forward pass.
+            for child in deterministic.modules():
+                if hasattr(child, "device"):
+                    try:
+                        child.device = device
+                    except Exception:
+                        pass
             b, t_in, channels = 1, self.protocol["frames_in"], self.protocol["channels"]
             height, width = self.protocol["image_height"], self.protocol["image_width"]
             history = torch.zeros(b, t_in, channels, height, width, device=device)
@@ -302,7 +376,14 @@ class RunSummaryCallback(pl.Callback):
 
             deterministic_flops = _profile_module(
                 deterministic,
-                lambda: trend_holder.setdefault("trend", deterministic(history)),
+                lambda: trend_holder.setdefault(
+                    "trend",
+                    _forecast_forward(
+                        deterministic,
+                        history,
+                        self.protocol["frames_out"],
+                    ),
+                ),
                 trainer,
             )
             trend = trend_holder.get(
@@ -358,13 +439,23 @@ class RunSummaryCallback(pl.Callback):
 
     def on_train_batch_start(self, trainer: pl.Trainer, pl_module: pl.LightningModule, batch: Any, batch_idx: int) -> None:
         if self._is_global_zero(trainer):
+            self._session_batch_count += 1
+            self._current_batch_timed = self._session_batch_count > self.timing_warmup_steps
+            if self._current_batch_timed and self.timing_sync_cuda and pl_module.device.type == "cuda":
+                torch.cuda.synchronize(pl_module.device)
             self._batch_start = time.perf_counter()
 
     def on_train_batch_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule, outputs: Any, batch: Any, batch_idx: int) -> None:
         if not self._is_global_zero(trainer):
             return
         if self._batch_start:
-            self._active_train_seconds += max(0.0, time.perf_counter() - self._batch_start)
+            if self._current_batch_timed and self.timing_sync_cuda and pl_module.device.type == "cuda":
+                torch.cuda.synchronize(pl_module.device)
+            elapsed = max(0.0, time.perf_counter() - self._batch_start)
+            self._active_train_seconds += elapsed
+            if self._current_batch_timed:
+                self._timed_train_seconds += elapsed
+                self._timed_train_batches += 1
             self._batch_start = 0.0
         current_step = int(trainer.global_step)
         if current_step - self._last_written_step >= self.summary_interval_steps:

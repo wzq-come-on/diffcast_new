@@ -34,7 +34,7 @@ def parse_args():
     p.add_argument("--loss_alpha", type=float, default=0.5, help="DiffCast loss weight: total = alpha * diffusion + (1-alpha) * deterministic.")
     p.add_argument("--timesteps", type=int, default=1000, help="Number of diffusion noise levels used during training.")
     p.add_argument("--sampling_timesteps", type=int, default=250, help="Number of DDIM denoising steps used during validation/test sampling.")
-    p.add_argument("--probabilistic", type=str, default="none", help="Probability head: none, diffcast, residual_diffusion, temporal_residual_dit, trajres_diffusion, rescasformer, udip, or universal_residual_diffusion.")
+    p.add_argument("--probabilistic", type=str, default="none", help="Probability head: none, diffcast, residual_diffusion, temporal_residual_dit, motion_residual_dit, trajres_diffusion, rescasformer, udip, or universal_residual_diffusion.")
     p.add_argument("--deterministic_params_json", type=str, default="{}", help="JSON object forwarded to a migrated deterministic model.")
     p.add_argument("--probabilistic_params_json", type=str, default="{}", help="JSON object forwarded to the selected probabilistic model.")
     p.add_argument("--deterministic_checkpoint", type=str, default=None, help="Optional deterministic checkpoint used to initialize a migrated probabilistic run.")
@@ -73,6 +73,44 @@ def parse_args():
     p.add_argument("--grad_acc_step", type=int, default=1)
     p.add_argument("--max_grad_norm", type=float, default=1.0)
     p.add_argument("--precision", type=str, default="32", help="Lightning precision: 32, 16-mixed, bf16-mixed")
+    p.add_argument(
+        "--torch_compile",
+        action="store_true",
+        help="Compile the model.predict training and inference paths with torch.compile.",
+    )
+    p.add_argument(
+        "--torch_compile_backend",
+        type=str,
+        default="inductor",
+        help="Backend forwarded to torch.compile.",
+    )
+    p.add_argument(
+        "--torch_compile_mode",
+        type=str,
+        default="default",
+        choices=["default", "reduce-overhead", "max-autotune"],
+        help="Mode forwarded to torch.compile.",
+    )
+    p.add_argument(
+        "--torch_compile_scope",
+        type=str,
+        default="auto",
+        choices=["auto", "predict", "phydnet_blocks"],
+        help=(
+            "Compile scope. auto uses safe stateless blocks for PhyDNet and the "
+            "whole predict path for other models."
+        ),
+    )
+    p.add_argument(
+        "--torch_compile_fullgraph",
+        action="store_true",
+        help="Require a single full graph instead of allowing graph breaks.",
+    )
+    p.add_argument(
+        "--torch_compile_dynamic",
+        action="store_true",
+        help="Enable dynamic-shape compilation. Fixed SEVIR shapes normally do not need it.",
+    )
 
     # ---------------- Trainer / Checkpoints ----------------
     p.add_argument("--max_epochs", type=int, default=200, help="Epoch limit used when --max_steps is disabled.")
@@ -104,12 +142,43 @@ def parse_args():
     p.add_argument("--exp_note", type=str, default="debug")
     p.add_argument("--resume", type=str, default=None, help="Path to .ckpt for resume/test.")
     p.add_argument("--weights", type=str, default=None, help="Load a native weights checkpoint, then start with a fresh optimizer or run --test.")
+    p.add_argument(
+        "--initialize_from_checkpoint",
+        type=str,
+        default=None,
+        help=(
+            "Initialize a motion_residual_dit run from a compatible Lightning "
+            "checkpoint while starting a fresh optimizer."
+        ),
+    )
     p.add_argument("--test", action="store_true", help="Only run test from --resume or --weights checkpoint.")
     p.add_argument("--test_save_limit", type=int, default=16, help="Number of test samples to visualize.")
     p.add_argument("--test_save_dir", type=str, default=None, help="Directory for test visualizations and metrics.json.")
+    p.add_argument(
+        "--test_regime_analysis",
+        action="store_true",
+        help="Write test-time deterministic-vs-residual-DiT intensity and high-frequency diagnostics.",
+    )
     p.add_argument("--visualization_version", type=str, default="v2_history_prediction_gt_residual")
     p.add_argument("--summary_interval_steps", type=int, default=100, help="Write run_summary.json every N optimizer steps.")
     p.add_argument("--skip_flops_profile", action="store_true", help="Skip the one-time diagnostic FLOPs profile.")
+    p.add_argument(
+        "--timing_warmup_steps",
+        type=int,
+        default=10,
+        help="Training batches excluded from stable step-time estimates.",
+    )
+    p.add_argument(
+        "--timing_sync_cuda",
+        action="store_true",
+        help="Synchronize CUDA around timed training batches for accurate wall-clock latency.",
+    )
+    p.add_argument(
+        "--inference_timing_warmup_batches",
+        type=int,
+        default=5,
+        help="Test batches excluded from model-only inference latency statistics.",
+    )
     p.add_argument(
         "--limit_test_batches",
         type=int,
@@ -129,6 +198,10 @@ def validate_args(args) -> None:
         raise ValueError("--deterministic_params_json must decode to a JSON object")
     if not isinstance(args.probabilistic_params, dict):
         raise ValueError("--probabilistic_params_json must decode to a JSON object")
+    if args.timing_warmup_steps < 0:
+        raise ValueError("--timing_warmup_steps must be non-negative")
+    if args.inference_timing_warmup_batches < 0:
+        raise ValueError("--inference_timing_warmup_batches must be non-negative")
     args.probabilistic = args.probabilistic.strip().lower()
     if args.use_diff:
         if args.probabilistic not in {"none", "diffcast"}:
@@ -146,8 +219,28 @@ def validate_args(args) -> None:
         raise ValueError("--joint_warmup_epochs requires --joint_training")
     if args.probabilistic_sampling_steps <= 0:
         raise ValueError("--probabilistic_sampling_steps must be positive")
-    if args.resume and args.weights:
-        raise ValueError("Use either --resume or --weights, not both")
+    initialization_sources = (
+        args.resume,
+        args.weights,
+        args.deterministic_checkpoint,
+        args.initialize_from_checkpoint,
+    )
+    if sum(value is not None for value in initialization_sources) > 1:
+        raise ValueError(
+            "Use only one of --resume, --weights, --deterministic_checkpoint, "
+            "or --initialize_from_checkpoint"
+        )
+    if args.initialize_from_checkpoint:
+        if args.probabilistic != "motion_residual_dit":
+            raise ValueError(
+                "--initialize_from_checkpoint currently requires "
+                "--probabilistic motion_residual_dit"
+            )
+        if args.test:
+            raise ValueError(
+                "--initialize_from_checkpoint starts a fresh fine-tuning run; "
+                "use --resume to test a completed motion checkpoint"
+            )
     if args.deterministic_lr is not None and args.deterministic_lr <= 0:
         raise ValueError("--deterministic_lr must be positive")
     if args.probabilistic_lr is not None and args.probabilistic_lr <= 0:
@@ -337,6 +430,40 @@ def load_native_weights(lit_model: pl.LightningModule, checkpoint_path: str) -> 
     return payload
 
 
+def load_motion_finetune_checkpoint(
+    lit_model: pl.LightningModule,
+    checkpoint_path: str,
+) -> dict[str, object]:
+    """Load every shared tensor and allow only newly added motion parameters."""
+
+    payload = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    if not isinstance(payload, dict) or not isinstance(payload.get("state_dict"), dict):
+        raise TypeError("initialization checkpoint must be a Lightning state_dict")
+    state = payload["state_dict"]
+    missing, unexpected = lit_model.load_state_dict(state, strict=False)
+    allowed_markers = (".motion_encoder.", ".motion_fusers.")
+    invalid_missing = [
+        key for key in missing if not any(marker in key for marker in allowed_markers)
+    ]
+    if invalid_missing or unexpected:
+        raise RuntimeError(
+            "motion checkpoint initialization was not exact: "
+            f"invalid_missing={invalid_missing[:8]}, unexpected={list(unexpected)[:8]}"
+        )
+    rank_zero_info(
+        "Initialized motion_residual_dit from compatible Lightning checkpoint "
+        f"{checkpoint_path}; shared_tensors={len(state)}, "
+        f"new_motion_tensors={len(missing)}, source_epoch={payload.get('epoch')}, "
+        f"source_step={payload.get('global_step')}"
+    )
+    return {
+        "source_epoch": payload.get("epoch"),
+        "source_step": payload.get("global_step"),
+        "shared_tensors": len(state),
+        "new_motion_tensors": len(missing),
+    }
+
+
 def load_deterministic_checkpoint(lit_model: pl.LightningModule, checkpoint_path: str) -> None:
     """Load either a migrated wrapper checkpoint or a bare deterministic state dict."""
     loader = getattr(lit_model.model, "load_deterministic_checkpoint", None)
@@ -347,7 +474,7 @@ def load_deterministic_checkpoint(lit_model: pl.LightningModule, checkpoint_path
     payload = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     if not isinstance(payload, dict):
         raise TypeError("deterministic checkpoint must contain a state dictionary")
-    state = payload.get("state_dict", payload)
+    state = payload.get("state_dict", payload.get("model", payload))
     if not isinstance(state, dict):
         raise TypeError("deterministic checkpoint state_dict must be a dictionary")
     normalized = {
@@ -493,6 +620,7 @@ def main():
         visual_save_fn=dm.visual_save_fn,
         test_save_dir=test_save_dir,
         test_save_limit=args.test_save_limit,
+        test_regime_analysis=args.test_regime_analysis,
         seed=args.seed,
         run_hparams=vars(args),
         visualization_version=args.visualization_version,
@@ -507,17 +635,21 @@ def main():
         deterministic_lr=args.deterministic_lr,
         probabilistic_lr=args.probabilistic_lr,
         joint_warmup_epochs=args.joint_warmup_epochs,
+        torch_compile_enabled=args.torch_compile,
+        torch_compile_backend=args.torch_compile_backend,
+        torch_compile_mode=args.torch_compile_mode,
+        torch_compile_scope=args.torch_compile_scope,
+        torch_compile_fullgraph=args.torch_compile_fullgraph,
+        torch_compile_dynamic=args.torch_compile_dynamic,
+        inference_timing_warmup_batches=args.inference_timing_warmup_batches,
     )
 
     if args.deterministic_checkpoint:
-        if args.resume or args.weights:
-            raise ValueError(
-                "Use only one of --resume, --weights, or "
-                "--deterministic_checkpoint."
-            )
         load_deterministic_checkpoint(lit_model, args.deterministic_checkpoint)
     if args.weights:
         load_native_weights(lit_model, args.weights)
+    if args.initialize_from_checkpoint:
+        load_motion_finetune_checkpoint(lit_model, args.initialize_from_checkpoint)
 
     if args.test:
         callbacks = []
@@ -564,8 +696,21 @@ def main():
                 ),
             )
 
-        tb_logger = TensorBoardLogger(save_dir=str(exp_dir), name="tb_logs")
-        csv_logger = CSVLogger(save_dir=str(exp_dir), name="csv_logs")
+        # DDP re-executes this entry point once per rank.  Letting each rank
+        # auto-discover a logger version races on shared storage: one process
+        # can attempt the first event write before another has finished making
+        # the version directory.  Fix the version and create the paths before
+        # constructing either logger so all ranks share one stable location.
+        tb_version = 0
+        csv_version = 0
+        ensure_dir(exp_dir / "tb_logs" / f"version_{tb_version}")
+        ensure_dir(exp_dir / "csv_logs" / f"version_{csv_version}")
+        tb_logger = TensorBoardLogger(
+            save_dir=str(exp_dir), name="tb_logs", version=tb_version
+        )
+        csv_logger = CSVLogger(
+            save_dir=str(exp_dir), name="csv_logs", version=csv_version
+        )
         logger = [tb_logger, csv_logger]
         enable_checkpointing = True
 
@@ -588,6 +733,12 @@ def main():
                     "joint_training": args.joint_training,
                     "joint_warmup_epochs": args.joint_warmup_epochs,
                     "probabilistic_params": args.probabilistic_params,
+                    "torch_compile": args.torch_compile,
+                    "torch_compile_backend": args.torch_compile_backend,
+                    "torch_compile_mode": args.torch_compile_mode,
+                    "torch_compile_scope": args.torch_compile_scope,
+                    "torch_compile_fullgraph": args.torch_compile_fullgraph,
+                    "torch_compile_dynamic": args.torch_compile_dynamic,
                 },
                 frames_in=args.frames_in,
                 frames_out=args.frames_out,
@@ -599,9 +750,11 @@ def main():
                     if args.probabilistic not in {"", "none"}
                     else None
                 ),
-                resume_path=args.resume,
+        resume_path=args.resume or args.initialize_from_checkpoint,
                 summary_interval_steps=args.summary_interval_steps,
                 profile_flops=not args.skip_flops_profile,
+                timing_warmup_steps=args.timing_warmup_steps,
+                timing_sync_cuda=args.timing_sync_cuda,
             ),
         )
 
@@ -662,7 +815,9 @@ def main():
             trainer.test(lit_model, datamodule=dm, ckpt_path=None)
         return
 
-    if args.resume is not None and Path(args.resume).suffix.lower() in {".pt", ".pth"}:
+    if args.initialize_from_checkpoint is not None:
+        trainer.fit(lit_model, datamodule=dm, ckpt_path=None)
+    elif args.resume is not None and Path(args.resume).suffix.lower() in {".pt", ".pth"}:
         if args.probabilistic != "diffcast":
             raise ValueError(
                 "Migrated probabilistic training resumes from Lightning .ckpt files. "

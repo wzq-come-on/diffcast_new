@@ -19,6 +19,11 @@ __pycache__/
 # Logs and dumps
 *.log
 core.*
+
+# Markdown documentation (kept locally, not committed)
+*.md
+*.markdown
+
 wandb/
 lightning_logs/
 
