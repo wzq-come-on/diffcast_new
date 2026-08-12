@@ -31,6 +31,10 @@ register_probabilistic(
     "temporal_residual_dit",
     "models.probabilistic.temporal_residual_dit:TemporalResidualDiffusionModel",
 )
+register_probabilistic(
+    "motion_residual_dit",
+    "models.probabilistic.motion_residual_dit:MotionResidualDiffusionModel",
+)
 
 __all__ = [
     "ProbabilisticModel",
