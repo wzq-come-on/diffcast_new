@@ -379,7 +379,7 @@ def load_motion_finetune_checkpoint(
 
     payload = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     if not isinstance(payload, dict) or not isinstance(payload.get("state_dict"), dict):
-        raise TypeError("initialization checkpoint must be a Lightning state_dict")
+        raise TypeError("initialization checkpoint must contain a state_dict")
     state = payload["state_dict"]
     missing, unexpected = lit_model.load_state_dict(state, strict=False)
     allowed_markers = (".motion_encoder.", ".motion_fusers.")
@@ -392,7 +392,7 @@ def load_motion_finetune_checkpoint(
             f"invalid_missing={invalid_missing[:8]}, unexpected={list(unexpected)[:8]}"
         )
     rank_zero_info(
-        "Initialized motion_residual_dit from compatible Lightning checkpoint "
+        "Initialized motion_residual_dit from compatible checkpoint "
         f"{checkpoint_path}; shared_tensors={len(state)}, "
         f"new_motion_tensors={len(missing)}, source_epoch={payload.get('epoch')}, "
         f"source_step={payload.get('global_step')}"
@@ -665,7 +665,7 @@ def main():
                     if args.probabilistic not in {"", "none"}
                     else None
                 ),
-        resume_path=args.resume or args.initialize_from_checkpoint,
+                resume_path=args.resume or args.initialize_from_checkpoint,
                 summary_interval_steps=args.summary_interval_steps,
                 profile_flops=not args.skip_flops_profile,
             ),
